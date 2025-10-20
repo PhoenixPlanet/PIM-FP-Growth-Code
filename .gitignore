@@ -1,0 +1,40 @@
+.vscode
+.cache
+
+# Python virtual environments
+venv/
+env/
+.venv/
+.env/
+
+# Python cache files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Compiled C++ files
+*.o
+*.out
+*.exe
+build/
+
+# IDE files
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Build directories
+dist/
+
+# Temporary files
+*.tmp
+*.temp
+
+# Test Outputs
+output/
+perf_results/
+heavy_output/

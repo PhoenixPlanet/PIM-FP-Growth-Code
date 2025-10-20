@@ -1,0 +1,287 @@
+#include "include/fpgrowth.h"
+#include <algorithm>
+#include <thread>
+#include "include/mine_candidates_cpu.h"
+#include <vector>
+#include <map>
+#include <functional>
+#include <unordered_map>
+#include <utility>
+
+#include "include/param.h"
+#include "include/timer.h"
+
+void print_tree(Node* node, int depth = 0) {
+    for (int i = 0; i < depth; ++i) std::cout << "  ";
+    #ifdef PRINT
+    if (node->item == -1)
+        std::cout << "(root)";
+    else
+        std::cout << node->item << " (" << node->count << ")";
+    std::cout << std::endl;
+    #endif
+
+    for (Node* child : node->child) {
+        print_tree(child, depth + 1);
+    }
+}
+
+void FPTree::build_tree() {
+    Timer::instance().start("Scan for freq items");
+    std::vector<std::pair<int, int>> frequent_items = _db->scan_for_frequent_items(_min_support);
+    Timer::instance().stop();
+
+    Timer::instance().start("Build FP-Tree");
+    std::sort(frequent_items.begin(), frequent_items.end(), [](const auto& a, const auto& b) {
+        return a.second > b.second;
+    });
+
+    _frequent_itemsets_1.clear();
+    for (const auto& item : frequent_items) {
+        _frequent_itemsets_1.push_back({static_cast<uint32_t>(item.first), -1});
+    }
+
+    _header_table.clear();
+    for (const auto& item : frequent_items) {
+        HeaderTableEntry entry;
+        entry.item = item.first;
+        entry.frequency = item.second;
+        _header_table.push_back(entry);
+    }
+
+    _db->seek_to_start();
+    _leaf_head = nullptr;
+    std::deque<std::vector<int>> items_list = _db->filtered_items();
+    while (items_list.size() > 0) {
+        std::vector<int> items = items_list.front();
+        items_list.pop_front();
+
+        Node* current_node = _root;
+        for (int item : items) {
+            bool found = false;
+            for (Node* child : current_node->child) {
+                if (child->item == item) {
+                    child->count++;
+                    current_node = child;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                Node* new_node = new Node(item, 1, current_node);
+                
+                if (current_node != _root && current_node->child.empty()) {
+                    Node* prev = current_node->prev_leaf;
+                    Node* next = current_node->next_leaf;
+
+                    if (_leaf_head == current_node) {
+                        _leaf_head = current_node->next_leaf;
+                        if (_leaf_head) {
+                            _leaf_head->prev_leaf = nullptr;
+                        }
+                    }
+
+                    if (prev) {
+                        prev->next_leaf = next;
+                    }
+                    if (next) {
+                        next->prev_leaf = prev;
+                    }
+
+                    current_node->next_leaf = nullptr;
+                    current_node->prev_leaf = nullptr;
+                }
+
+                if (_leaf_head == nullptr) {
+                    _leaf_head = new_node;
+                    new_node->next_leaf = nullptr;
+                    new_node->prev_leaf = nullptr;
+                } else {
+                    new_node->prev_leaf = nullptr;
+                    new_node->next_leaf = _leaf_head;
+                    _leaf_head->prev_leaf = new_node;
+                    _leaf_head = new_node;
+                }
+
+                current_node->child.push_back(new_node);
+                current_node = current_node->child.back();
+                auto htb_entry = std::find_if(_header_table.begin(), _header_table.end(), [&item](const HeaderTableEntry& entry) {
+                    return entry.item == item;
+                });
+                if (htb_entry != _header_table.end()) {
+                    htb_entry->node_link.push_back(new_node);
+                } else {
+                    std::cerr << "Error: Item not found in header table: " << item << std::endl;
+                }
+            }
+        }
+    }
+    Timer::instance().stop();
+}
+
+void FPTree::build_fp_array() {
+    std::map<Node*, int> item_idx_table;
+    _fp_array.clear();
+
+    Node* target_leaf = _leaf_head;
+    while (target_leaf) {
+        Node* current = target_leaf;
+        _fp_array.push_back(FPArrayEntry {current->item, -1, current->count, current->depth});
+        while (current) {
+            if (current->item == 0) break;
+
+            Node* parent = current->parent;
+            FPArrayEntry& last_entry = _fp_array.back();
+            if (item_idx_table.find(parent) != item_idx_table.end()) {
+                last_entry.parent_pos = item_idx_table[parent];
+                break;
+            }
+
+            item_idx_table[parent] = _fp_array.size();
+            last_entry.parent_pos = item_idx_table[parent];
+
+            _fp_array.push_back({parent->item, -1, parent->count, parent->depth});
+            current = parent;
+        }
+        target_leaf = target_leaf->next_leaf;
+    }
+}
+
+void FPTree::build_k1_ele_pos() {
+    _k1_ele_pos.clear();
+    
+    for (uint32_t i = 0; i < _fp_array.size(); ++i) {
+        const FPArrayEntry& entry = _fp_array[i];
+        _k1_ele_pos.push_back(ElePosEntry {entry.item, i, entry.support, 0});
+    }
+}
+
+void FPTree::cpu_mine_candidates(const std::vector<ElePosEntry>& ele_pos, 
+                                 std::unordered_map<uint64_t, TempCandidates>& candidate_map) {
+    Timer::instance().start("Mine Freq Items - Preprocess");
+    // Distribute ElePos across Threads (Divide Ele Pos into chunks)
+    std::vector<std::vector<ElePosEntry>> distributed;
+    int quotent = ele_pos.size() / NR_THREADS;
+    int remainder = ele_pos.size() % NR_THREADS;
+    
+    int max_candidates = 0;
+    std::vector<int> candidate_cnts(NR_THREADS, 0);
+    for (int i = 0; i < NR_THREADS; ++i) {
+        int start = i * quotent + std::min(i, remainder);
+        int end = start + quotent + (i < remainder ? 1 : 0);
+        distributed.push_back(std::vector<ElePosEntry>(ele_pos.begin() + start, ele_pos.begin() + end));
+
+        // TODO: Consider this logic to be moved to the DPU code
+        int candidate_start_idx = 0;
+        for (int j = 0; j < (int)distributed.back().size(); ++j) {
+            distributed.back()[j].candidate_start_idx = candidate_start_idx;
+            if (distributed.back()[j].item == 0) continue;
+            candidate_start_idx += _fp_array[distributed.back()[j].pos].depth - 1;
+        }
+        candidate_cnts[i] = candidate_start_idx;
+        max_candidates = std::max(max_candidates, candidate_start_idx);
+    }
+
+    std::vector<std::vector<uint32_t>> counts(NR_THREADS, std::vector<uint32_t>(1, 0));
+    for (int i = 0; i < NR_THREADS; ++i) {
+        counts[i][0] = distributed[i].size();
+        int padding = distributed[0].size() - distributed[i].size();
+        if (padding > 0) {
+            distributed[i].resize(distributed[i].size() + padding, {0, 0, 0, 0}); // Pad with zeros
+        }
+    }
+    Timer::instance().stop();
+
+    Timer::instance().start("Mine Freq Items - Exec");
+    std::thread threads[NR_THREADS];
+    std::vector<std::vector<CandidateEntry>> candidates(NR_THREADS, std::vector<CandidateEntry>(max_candidates));
+    for (int i = 0; i < NR_THREADS; ++i) {
+        threads[i] = std::thread(mine_candidates_worker, i, NR_THREADS, std::ref(distributed[i]), std::ref(_fp_array), std::ref(candidates[i]));
+    }
+    for (int i = 0; i < NR_THREADS; ++i) {
+        threads[i].join();
+    }
+    Timer::instance().stop();
+
+    Timer::instance().start("Mine Freq Items - Postprocess");
+    //Merge Candidates
+    for (int i = 0; i < NR_THREADS; ++i) {
+        for (int j = 0; j < candidate_cnts[i]; ++j) {
+            const CandidateEntry& candidate = candidates[i][j];
+            if (candidate.suffix_item == 0) continue; // Skip root item
+            uint64_t key = (static_cast<uint64_t>(candidate.prefix_item) << 32) | candidate.suffix_item;
+            
+            auto it = candidate_map.try_emplace(key, candidate);
+            if (!it.second) {
+                it.first->second.add_candidate(candidate);
+            }
+        }
+    }
+    Timer::instance().stop();
+}
+
+std::unordered_map<uint64_t, TempCandidates> FPTree::mine_candidates(const std::vector<ElePosEntry>& ele_pos) {
+    std::unordered_map<uint64_t, TempCandidates> candidate_map;
+    
+    int max_elepos = (MRAM_FP_ELEPOS_SZ / sizeof(ElePosEntry)) * NR_THREADS;
+    //Partition ElePos if too large
+    for (int partition = 0; partition < (int)ele_pos.size(); partition += max_elepos) {
+        int end = std::min(static_cast<int>(ele_pos.size()), partition + max_elepos);
+        std::vector<ElePosEntry> ele_pos_partition(ele_pos.begin() + partition, ele_pos.begin() + end);
+        cpu_mine_candidates(ele_pos_partition, candidate_map);
+    }
+
+    return candidate_map;
+}
+
+void FPTree::mine_frequent_itemsets() {
+    std::vector<ElePosEntry> ele_pos = _k1_ele_pos;
+    while (ele_pos.size() > 0) {
+        //Mine Candidate
+        auto candidates = std::move(mine_candidates(ele_pos));
+
+        Timer::instance().start("Mine Freq Items - Merge Results");
+        std::vector<ElePosEntry> next_ele_pos;
+        for (const auto& [key, candidate_set] : candidates) {
+            if ((int)candidate_set.get_support() >= _min_support) {
+                //Save K+1 Frequent Itemset
+                uint32_t prefix_item = candidate_set.get_prefix_item();
+                _frequent_itemsets_gt1.push_back({prefix_item, candidate_set.get_suffix_item()});
+
+                //Create K+1 ElePos
+                uint32_t itemset_id = _itemset_id++;
+                for (const auto& candidate : candidate_set.candidates) {
+                    next_ele_pos.push_back(ElePosEntry {
+                        itemset_id,
+                        candidate.suffix_item_pos,
+                        candidate.support,
+                        0
+                    });
+                }
+            }
+        }
+        ele_pos.swap(next_ele_pos);
+        Timer::instance().stop();
+    }
+}
+
+void FPTree::delete_tree(Node* node) {
+    if (!node) return;
+    
+    // Delete all children first
+    while (!node->child.empty()) {
+        Node* child = node->child.front();
+        node->child.pop_front();
+        delete_tree(child);
+    }
+    
+    // Clear the child list to be safe
+    node->child.clear();
+    
+    // Delete the node itself
+    delete node;
+}
+
+void FPTree::delete_tree() {
+    delete_tree(_root);
+}
